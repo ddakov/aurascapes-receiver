@@ -5,11 +5,14 @@
  * still 4K video) and plays its music and ambience as two independent looping channels.
  * All media is streamed from the phone's in-app server on the local Wi-Fi network; nothing
  * is uploaded anywhere. Messages use the custom namespace below (see CastProtocol.swift).
+ *
+ * Ambient animations (ambient.js, optional) run only for scenes whose message carries an
+ * `animation` and while the phone's mix says `ambientAnimations: true`.
  */
 'use strict';
 
 const NAMESPACE = 'urn:x-cast:com.serdicastudio.aurascapes';
-const RECEIVER_VERSION = '1.0';
+const RECEIVER_VERSION = '1.1';
 const CROSSFADE_SECONDS = 2;
 
 const state = {
@@ -17,6 +20,7 @@ const state = {
   playing: true,
   muted: false,
   kenBurns: true,
+  ambient: false,       // ambient animations, only when the phone turns them on
   volumes: { music: 0.8, ambience: 0.6 },
   master: 1,            // sleep-timer fade
   errors: [],
@@ -107,6 +111,12 @@ function applyTransport() {
   document.querySelectorAll('.layer.kenburns img').forEach((img) => {
     img.style.animationPlayState = state.playing ? 'running' : 'paused';
   });
+  if (ambient) {
+    ambient.setRunning(state.playing);
+    document.querySelectorAll('.layer.kenburns .ambient').forEach((element) => {
+      element.style.animationPlayState = state.playing ? 'running' : 'paused';
+    });
+  }
 }
 
 /** Applies transport, then ramps both channels to their target volume over `seconds`. */
@@ -122,6 +132,11 @@ function applyMix(seconds) {
 const layers = [document.getElementById('layer-a'), document.getElementById('layer-b')];
 let frontLayer = 1;
 
+/** Ambient Animation Engine (ambient.js), if loaded. */
+const ambient = (typeof AuraAmbient !== 'undefined' && AuraAmbient && AuraAmbient.createEngine)
+  ? AuraAmbient.createEngine(document, window)
+  : null;
+
 function gradient(palette) {
   const colors = (palette && palette.length) ? palette : ['#000000'];
   return `linear-gradient(45deg, ${(colors.length > 1 ? colors : colors.concat(colors)).join(', ')})`;
@@ -130,6 +145,7 @@ function gradient(palette) {
 function showArtwork(scene) {
   const back = layers[1 - frontLayer];
   const front = layers[frontLayer];
+  if (ambient) ambient.detach(back);
   back.innerHTML = '';
   back.classList.remove('kenburns');
   back.style.background = gradient(scene.palette);
@@ -139,6 +155,11 @@ function showArtwork(scene) {
     back.classList.add('visible');
     front.classList.remove('visible');
     frontLayer = 1 - frontLayer;
+    if (ambient) {
+      // Stop the old scene's animation once it has faded out.
+      const old = ambient.overlayFor(front);
+      if (old) setTimeout(() => ambient.detach(front, old), CROSSFADE_SECONDS * 1000 + 200);
+    }
     document.getElementById('splash').classList.add('hidden');
     showCaption(scene);
     sendStatus('artwork-shown');
@@ -168,6 +189,8 @@ function showArtwork(scene) {
       back.style.setProperty('--kb-scale', (1.06 + Math.random() * 0.06).toFixed(3));
       back.style.setProperty('--kb-x', `${(Math.random() * 4 - 2).toFixed(2)}%`);
       back.style.setProperty('--kb-y', `${(Math.random() * 3 - 1.5).toFixed(2)}%`);
+      // Before Ken Burns starts, so the animation drifts in step with the image.
+      if (ambient && scene.animation) ambient.attach(back, scene.animation);
       if (state.kenBurns) back.classList.add('kenburns');
       img.style.animationPlayState = state.playing ? 'running' : 'paused';
       reveal();
@@ -211,6 +234,8 @@ function handleMessage(message) {
       state.muted = !!message.muted;
       state.playing = !!message.playing;
       state.kenBurns = message.kenBurns !== false;
+      state.ambient = message.ambientAnimations === true;
+      if (ambient) ambient.setEnabled(state.ambient);
       const fade = Number(message.fadeOutSeconds) || 0;
       if (fade > 0) {
         // Sleep timer: start the fade once; repeated mix messages must not restart it.
@@ -274,6 +299,7 @@ function sendStatus(reason) {
     ambience: channelStatus(channels.ambience),
     h264UHD: capability('avc1.640033', 3840, 2160),
     hevcUHD: capability('hev1.1.6.L153.B0', 3840, 2160),
+    ambient: ambient ? ambient.status() : null,
     errors: state.errors,
     userAgent: navigator.userAgent,
   };
@@ -308,4 +334,4 @@ options.statusText = 'AuraScapes';
 context.start(options);
 
 // For diagnostics in the Chrome remote debugger and for the receiver's unit tests.
-globalThis.auraReceiver = { state, channels, handleMessage, sendStatus };
+globalThis.auraReceiver = { state, channels, handleMessage, sendStatus, ambient };

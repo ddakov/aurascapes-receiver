@@ -35,6 +35,17 @@ html, body {
   animation: kenburns 45s ease-in-out infinite alternate;
 }
 
+/* Ambient animations: the artwork's 16:9 frame (set by ambient.js), drifting with the image. */
+.layer .ambient {
+  position: absolute;
+  pointer-events: none;
+  transform-origin: 50% 50%;
+}
+
+.layer.kenburns .ambient {
+  animation: kenburns 45s ease-in-out infinite alternate;
+}
+
 @keyframes kenburns {
   from { transform: scale(1.0) translate(0, 0); }
   to { transform: scale(var(--kb-scale, 1.1)) translate(var(--kb-x, 2%), var(--kb-y, 1%)); }
