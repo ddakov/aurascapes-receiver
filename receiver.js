@@ -20,13 +20,19 @@
  * does the phone hear "video failed". There is never a second loop beside another. A picture that is
  * already on is left alone when it is sent again, and the caption shows once per scene.
  *
+ * Held media (1.5): the loop, the music track and the ambience are also loaded whole into this page's memory, so they
+ * play on when the phone sleeps or leaves. Streaming stays the fallback: when the TV refuses such downloads, when
+ * memory is short, or until a download is done. A `next` message names the next track and scene and the sleep timer;
+ * they are loaded in advance, and only when the phone is gone at the time does the TV change by itself. Afterwards it
+ * alternates between what it holds. The status says what is held and what was changed alone, so the phone can follow.
+ *
  * Ambient animations (ambient.js, optional) run only for scenes whose message carries an
  * `animation` and while the phone's mix says `ambientAnimations: true`.
  */
 'use strict';
 
 const NAMESPACE = 'urn:x-cast:com.serdicastudio.aurascapes';
-const RECEIVER_VERSION = '1.4';
+const RECEIVER_VERSION = '1.5';
 const CROSSFADE_SECONDS = 2;
 
 const state = {
@@ -43,6 +49,246 @@ const state = {
 };
 
 const context = cast.framework.CastReceiverContext.getInstance();
+
+// MARK: - Held media
+
+/** Downloads come in pieces, so an interrupted one goes on where it stopped and a more important one can go first. */
+const PIECE_BYTES = 4e6;
+const PIECE_MS = 20000;
+/** All held media together; most TV boxes have 2 GB of memory for everything. */
+const HOLD_BYTES = (navigator.deviceMemory || 2) <= 1 ? 90e6 : 200e6;
+/** What the next scene's loop may need at least, before its download begins. */
+const ROOM_FOR_NEXT = 30e6;
+const TYPES = { mp4: 'video/mp4', m4a: 'audio/mp4', mp3: 'audio/mpeg', wav: 'audio/wav', flac: 'audio/flac', jpg: 'image/jpeg', png: 'image/png' };
+
+/** Whole files in memory, by file name: { source, bytes }. An address may change with the phone's; the names do not. */
+const held = new Map();
+/** Unfinished files: { parts, bytes, failures, notBefore }. */
+const downloads = new Map();
+/** Files that do not fit. */
+const tooBig = new Set();
+/** The media to hold, most important first: { name, url }. */
+let wants = [];
+let isDownloading = false;
+let everDownloaded = false;
+/** Why this TV cannot hold media, or null. */
+let refused = null;
+
+function nameOf(url) {
+  if (!url) return null;
+  const last = url.split('?')[0].split('/').pop();
+  try { return decodeURIComponent(last); } catch (error) { return last; }
+}
+
+function isHeld(url) { return held.has(nameOf(url)); }
+/** The held copy, or the phone's address. */
+function sourceOf(url) { const copy = held.get(nameOf(url)); return copy ? copy.source : url; }
+function heldBytes() { return [...held.values()].reduce((sum, file) => sum + file.bytes, 0); }
+function canHold(url) {
+  return !!url && !refused && !tooBig.has(nameOf(url)) && typeof fetch === 'function' && typeof Blob === 'function' && !!(window.URL || globalThis.URL).createObjectURL;
+}
+
+function loopURL() {
+  if (followingLoop) return followingLoop.video;
+  const picture = [incoming, topPicture(), recovery && recovery.picture].find((p) => p && p.kind === 'video');
+  return picture ? picture.url : null;
+}
+
+function refreshHeld() {
+  // The still picture too, so that the TV can come back to this scene alone.
+  const list = [loopURL(), channels.music.url, channels.ambience.url, state.still && state.scene && state.still.id === state.scene.id ? state.still.url : null];
+  const now = list.length;
+  if (next) list.push(next.track && next.track.url, next.scene && next.scene.image, next.scene && next.scene.video, next.scene && next.scene.ambience && next.scene.ambience.url,
+    next.scene && next.scene.music && next.scene.music.url);
+  const seen = new Set();
+  wants = list.map((url, index) => ({ url, name: nameOf(url), isNext: index >= now })).filter(({ url, name }) => url && !seen.has(name) && seen.add(name));
+  // Whatever still plays keeps its copy.
+  const inUse = new Set(seen);
+  pictures.concat(leaving, incoming || []).forEach((p) => inUse.add(nameOf(p.url)));
+  retiring.forEach((element) => inUse.add(element._name));
+  [...held.keys()].filter((name) => !inUse.has(name)).forEach((name) => { URL.revokeObjectURL(held.get(name).source); held.delete(name); });
+  [...downloads.keys()].filter((name) => !seen.has(name)).forEach((name) => downloads.delete(name));
+  [...tooBig].filter((name) => !seen.has(name)).forEach((name) => tooBig.delete(name));
+  download();
+}
+
+/** Loads one piece of the most important file that is not complete, then looks again. */
+async function download() {
+  if (isDownloading || !hasPhone()) return;
+  const now = performance.now();
+  const want = wants.find(({ url, name, isNext }) => canHold(url) && !held.has(name) && ((downloads.get(name) || {}).notBefore || 0) <= now
+    && (!isNext || heldBytes() + ROOM_FOR_NEXT <= HOLD_BYTES));
+  if (!want) return;
+  isDownloading = true;
+  const file = downloads.get(want.name) || { parts: [], bytes: 0, failures: 0, notBefore: 0 };
+  downloads.set(want.name, file);
+  const abort = typeof AbortController === 'function' ? new AbortController() : null;
+  // A phone that sleeps does not hang up, it just goes silent.
+  const timer = setTimeout(() => { if (abort) abort.abort(); }, PIECE_MS);
+  try {
+    const response = await fetch(want.url, { headers: { Range: `bytes=${file.bytes}-${file.bytes + PIECE_BYTES - 1}` }, cache: 'no-store', signal: abort ? abort.signal : undefined });
+    if (response.status !== 206 && response.status !== 200) throw new Error(`HTTP ${response.status}`);
+    const piece = await response.arrayBuffer();
+    const isWhole = response.status === 200;
+    if (isWhole) { file.parts = []; file.bytes = 0; }
+    file.parts.push(new Blob([piece]));
+    file.bytes += piece.byteLength;
+    file.failures = 0;
+    everDownloaded = true;
+    const total = Number(((response.headers.get('Content-Range') || '').split('/')[1])) || null;
+    const isDone = isWhole || piece.byteLength < PIECE_BYTES || file.bytes === total;
+    if (downloads.get(want.name) === file) {
+      if (heldBytes() + Math.max(file.bytes, total || 0) > HOLD_BYTES) {
+        tooBig.add(want.name);
+        downloads.delete(want.name);
+        holdEnded(want.name);
+      } else if (isDone) {
+        const blob = new Blob(file.parts, { type: TYPES[want.name.split('.').pop().toLowerCase()] || '' });
+        held.set(want.name, { source: URL.createObjectURL(blob), bytes: file.bytes });
+        downloads.delete(want.name);
+        holdEnded(want.name);
+        sendStatus('held');
+      }
+    }
+  } catch (error) {
+    file.failures += 1;
+    file.notBefore = performance.now() + Math.min(30000, 1000 * 2 ** file.failures);
+    // Blocked by the TV's browser rather than by the network: streaming works, this never will.
+    if (!everDownloaded && file.failures >= 2 && hasPhone()) {
+      refused = String((error && error.message) || error);
+      sendStatus('held');
+    }
+    holdEnded(want.name);
+  } finally {
+    clearTimeout(timer);
+    isDownloading = false;
+  }
+  setTimeout(download, 0);
+}
+
+/** A file is held, or cannot be for now: a loop that waited for it starts. */
+function holdEnded(name) {
+  if (incoming && incoming.kind === 'video' && incoming.isWaiting && nameOf(incoming.url) === name) startVideo(incoming);
+}
+
+function heldStatus() {
+  const say = (...urls) => {
+    const all = urls.filter(Boolean);
+    if (!all.length) return null;
+    if (all.every(isHeld)) return 'held';
+    return all.some((url) => !isHeld(url) && !canHold(url)) ? 'streaming' : 'loading';
+  };
+  return {
+    loop: say(loopURL()),
+    music: say(channels.music.url),
+    ambience: say(channels.ambience.url),
+    nextMusic: next && next.track ? say(next.track.url) : null,
+    nextScene: next && next.scene ? say(next.scene.image, next.scene.video) : null,
+    megabytes: Math.round(heldBytes() / 1e6),
+    refused,
+  };
+}
+
+// MARK: - Without the phone
+
+/** The phone asks for the status every 10 seconds, so a longer silence means that it sleeps. */
+const SILENCE_MS = 25000;
+/** A phone that is only slow gets the first word. */
+const GRACE_MS = 3000;
+let lastMessageAt = null;
+/** From the phone's `next` message: { track, fade, scene, sceneAt, every, sleepAt, sleepFade }, times in this page's clock. */
+let next = null;
+/** What was changed here without the phone. */
+let alone = {};
+/** The scene shown alone whose loop follows once its still picture is on. */
+let followingLoop = null;
+
+function isAlone() { return lastMessageAt !== null && (!hasPhone() || performance.now() - lastMessageAt > SILENCE_MS); }
+
+function planNext(message) {
+  const now = performance.now();
+  const at = (seconds) => (Number(seconds) >= 0 && seconds != null ? now + Number(seconds) * 1000 : null);
+  next = {
+    track: message.track || null,
+    fade: fadeSecondsOf(message.fadeSeconds),
+    scene: message.scene || null,
+    sceneAt: at(message.sceneInSeconds),
+    every: Number(message.sceneEverySeconds) || null,
+    sleepAt: at(message.sleepInSeconds),
+    sleepFade: Number(message.sleepFadeSeconds) || 10,
+  };
+}
+
+/** The next track, if it is here. The one before becomes the next, so the TV alternates between the two. */
+function nextTrackAlone(channel) {
+  if (!next || !next.track || !isHeld(next.track.url) || nameOf(next.track.url) === nameOf(channel.url)) return false;
+  const before = { url: channel.url, title: channel.title };
+  setTrack(channel, next.track, next.fade);
+  next.track = before;
+  alone.music = true;
+  sendStatus('alone');
+  return true;
+}
+
+function nextSceneAlone() {
+  const scene = next.scene;
+  next.sceneAt = next.every ? performance.now() + next.every * 1000 : null;
+  if (!scene || !scene.image || !isHeld(scene.image) || (state.scene && state.scene.id === scene.id)) return;
+  const before = state.scene ? { ...state.scene, image: state.still && state.still.id === state.scene.id ? state.still.url : null, music: null } : null;
+  followingLoop = scene.video && isHeld(scene.video) ? scene : null;
+  alone.scene = true;
+  state.scene = scene;
+  state.still = { id: scene.id, url: scene.image };
+  next.scene = before;
+  showArtwork({ ...scene, video: null });
+  if (scene.music && isHeld(scene.music.url)) {
+    setTrack(channels.music, scene.music, fadeSecondsOf(scene.musicFadeSeconds));
+    alone.music = true;
+  }
+  setTrack(channels.ambience, scene.ambience && (isHeld(scene.ambience.url) || nameOf(scene.ambience.url) === nameOf(channels.ambience.url)) ? scene.ambience : null);
+  sendStatus('alone');
+}
+
+function sleepAlone() {
+  const fade = next.sleepFade;
+  next = null;
+  alone.slept = true;
+  state.master = 0;
+  applyMix(fade);
+  setTimeout(() => {
+    if (!alone.slept) return;
+    state.playing = false;
+    applyTransport();
+    endRecovery();
+    const top = topPicture();
+    if (top && top.kind === 'video' && stillUnder(top.scene.id)) uncover(top);
+    sendStatus('alone');
+  }, fade * 1000);
+}
+
+/** Once a second: sound that stands still, and what is due without the phone. */
+function everySecond() {
+  Object.values(channels).forEach(keepSounding);
+  if (next && isAlone() && state.playing && state.master !== 0) {
+    const now = performance.now();
+    if (next.sleepAt && now >= next.sleepAt + GRACE_MS) sleepAlone();
+    else if (next.sceneAt && now >= next.sceneAt + GRACE_MS) nextSceneAlone();
+  }
+  refreshHeld();
+  setTimeout(everySecond, 1000);
+}
+
+/** Moves a streamed sound to its held copy: ambience as soon as that is there, music only when the stream stands still. */
+function keepSounding(channel) {
+  const element = channel.element;
+  if (!element || element._held || element._ending || !state.playing || !isHeld(channel.url)) return;
+  const now = performance.now();
+  if (element._lastTime !== element.currentTime) { element._lastTime = element.currentTime; element._movedAt = now; }
+  const hasStopped = !!element.error || now - element._movedAt >= 1500;
+  if (!hasStopped && channel.kind === 'music') return;
+  if (!hasStopped && element.readyState < 3) return;
+  startElement(channel, channel.url, hasStopped ? 0.3 : CROSSFADE_SECONDS, element.currentTime);
+}
 
 // MARK: - Audio channels
 
@@ -93,21 +339,27 @@ function setTrack(channel, track, fadeSeconds = CROSSFADE_SECONDS) {
   const url = track ? track.url : null;
   channel.title = track ? track.title : null;
   if (channel.url === url) return;
+  // The same sound at the phone's new address: the held copy plays on.
+  if (url && channel.element && channel.element._held && !channel.element.error && nameOf(url) === nameOf(channel.url)) { channel.url = url; return; }
   startElement(channel, url, fadeSeconds);
 }
 
-/** Replaces the channel's element with a new one playing `url` from its start, crossfading. */
-function startElement(channel, url, fadeSeconds) {
+/** Replaces the channel's element with a new one playing `url` from its start, or from `at` seconds, crossfading. */
+function startElement(channel, url, fadeSeconds, at = 0) {
   const old = channel.element;
   channel.url = url;
   channel.element = null;
-  if (channel.kind === 'music') channel.fade = fadeSeconds;
+  if (channel.kind === 'music' && !at) channel.fade = fadeSeconds;
   if (old) {
     retiring.add(old);
     ramp(old, 0, fadeSeconds).then(() => endElement(old));
   }
   if (!url) return;
   const element = new Audio();
+  element._name = nameOf(url);
+  element._held = isHeld(url);
+  element._movedAt = performance.now();
+  if (at) element.addEventListener('loadedmetadata', () => { element.currentTime = at; }, { once: true });
   // Still set for music: if a self-crossfade comes too late, the track loops instead of stopping.
   element.loop = true;
   if (channel.kind === 'music') {
@@ -120,7 +372,7 @@ function startElement(channel, url, fadeSeconds) {
     logError(`${channel.kind} audio failed (code ${code}): ${url}`);
   });
   element.addEventListener('playing', () => sendStatus('audio-playing'));
-  element.src = url;
+  element.src = sourceOf(url);
   channel.element = element;
   if (state.playing) {
     element.play().catch((error) => logError(`${channel.kind} play() rejected: ${error.message}`));
@@ -130,13 +382,14 @@ function startElement(channel, url, fadeSeconds) {
 
 /** Near the end of a music track, starts it again from the beginning under a crossfade. */
 function crossfadeIntoStart(channel, element) {
-  if (channel.element !== element || element._ending || !state.playing || !state.musicRepeats) return;
+  if (channel.element !== element || element._ending || !state.playing || !(state.musicRepeats || isAlone())) return;
   const duration = element.duration;
   if (!(duration > 0) || !Number.isFinite(duration)) return;
   // Never more than half the track, so even a very short track keeps most of its own sound.
   const fade = Math.min(channel.fade, duration / 2);
   if (duration - element.currentTime > fade) return;
   element._ending = true;
+  if (!state.musicRepeats && nextTrackAlone(channel)) return;
   startElement(channel, channel.url, fade);
 }
 
@@ -219,6 +472,9 @@ function stillUnder(id) {
 
 function showArtwork(scene) {
   const wanted = pictureOf(scene);
+  // What is here already does not care about the phone's new address.
+  pictures.filter((p) => p.kind === wanted.kind && p.scene.id === scene.id && !p.isBroken && (p.isHeld || p.kind === 'image')
+    && p.url !== wanted.url && nameOf(p.url) === nameOf(wanted.url)).forEach((p) => { p.url = wanted.url; p.key = wanted.key; });
   if (recovery && recovery.picture.key !== wanted.key) endRecovery();
   if (incoming && incoming.key === wanted.key) { incoming.scene = scene; return; }
   if (recovery && recovery.timer) { retryLoop(); return; }  // the phone asks for the loop that is being recovered
@@ -281,7 +537,7 @@ function loadImage(picture) {
     picture.info = { kind: 'palette' };
     reveal(picture);  // the palette gradient stays visible
   };
-  img.src = picture.url;
+  img.src = sourceOf(picture.url);
   layer.appendChild(img);
 }
 
@@ -294,7 +550,24 @@ function whenDecoded(img, then) {
   setTimeout(once, 1000);
 }
 
+/** A loop over its still picture has a moment to be loaded whole; then it needs the phone no more. */
+const HOLD_WAIT_MS = 8000;
+
 function loadVideo(picture) {
+  if (stillUnder(picture.scene.id) && !isHeld(picture.url) && canHold(picture.url) && hasPhone()) {
+    picture.isWaiting = true;
+    picture.timer = setTimeout(() => { if (picture.isWaiting) startVideo(picture); }, HOLD_WAIT_MS);
+    refreshHeld();
+    return;
+  }
+  startVideo(picture);
+}
+
+function startVideo(picture) {
+  if (incoming !== picture) return;
+  clearTimeout(picture.timer);
+  picture.isWaiting = false;
+  picture.isHeld = isHeld(picture.url);
   const video = document.createElement('video');
   picture.media = video;
   video.muted = true;
@@ -321,7 +594,7 @@ function loadVideo(picture) {
     picture.timer = setTimeout(() => loopBroke(picture, 'did not start'),
       isFirstStart && hasPhone() ? Math.max(1000, Math.min(LOOP_LOAD_MS, left)) : LOOP_LOAD_MS);
   }
-  video.src = picture.url;
+  video.src = sourceOf(picture.url);
   picture.layer.appendChild(video);
 }
 
@@ -390,6 +663,15 @@ function destroy(picture) {
 /** Tells the phone, and the viewer if the scene is new. */
 function announce(picture) {
   state.imageInfo = picture.info;
+  if (followingLoop && picture.kind === 'image' && picture.scene.id === followingLoop.id) {
+    // Claimed until it is on its way, so that its copy stays.
+    const scene = followingLoop;
+    setTimeout(() => {
+      if (followingLoop !== scene) return;
+      followingLoop = null;
+      if (state.scene === scene) showArtwork({ ...scene, image: null });
+    }, FADE_MS + 100);
+  }
   showCaption(picture.scene);
   sendStatus('artwork-shown');
 }
@@ -435,7 +717,8 @@ function watch(picture) {
     const wasAsleep = document.visibilityState === 'hidden' || now - last.tick > 4000;
     if (wasAsleep || (next.time !== last.time && !framesStand)) movedAt = now;
     last = next;
-    if (now - movedAt > STALL_MS) { loopBroke(picture, `stalled at ${Math.round(video.currentTime)} s`); return; }
+    // With a whole copy at hand there is nothing to wait for.
+    if (now - movedAt > (!picture.isHeld && isHeld(picture.url) ? 1500 : STALL_MS)) { loopBroke(picture, `stalled at ${Math.round(video.currentTime)} s`); return; }
     if (now - movedAt > PUSH_MS && video.paused) video.play().catch(() => {});
     if (recovery && now - recovery.shownAt > HEALTHY_MS) endRecovery();
     picture.timer = setTimeout(tick, 1000);
@@ -455,8 +738,9 @@ function loopBroke(picture, reason) {
   if (incoming) return;  // the next picture is on its way already
   if (!recovery) recovery = { picture, attempts: 0, wasShown, askedAt: picture.askedAt };
   const isFirst = recovery.attempts === 0;
-  const phone = hasPhone();
-  const delay = phone ? RETRY_MS[recovery.attempts] : NO_PHONE_RETRY_MS;
+  const copy = isHeld(picture.url);
+  const phone = hasPhone() || copy;
+  const delay = copy && !picture.isHeld ? 50 : phone ? RETRY_MS[recovery.attempts] : NO_PHONE_RETRY_MS;
   const isTooLate = phone && !recovery.wasShown && performance.now() - recovery.askedAt + (delay || 0) > FIRST_START_MS;
   if (phone && (delay === undefined || isTooLate)) {
     endRecovery();
@@ -510,14 +794,19 @@ function showCaption(scene) {
 
 function handleMessage(message) {
   if (!message || typeof message !== 'object') return;
+  lastMessageAt = performance.now();
   switch (message.type) {
     case 'scene':
+      alone = {};
+      followingLoop = null;
       state.scene = message;
+      if (message.image) state.still = { id: message.id, url: message.image };
       showArtwork(message);
       setTrack(channels.music, message.music, fadeSecondsOf(message.musicFadeSeconds));
       setTrack(channels.ambience, message.ambience);
       break;
     case 'music':
+      alone.music = false;
       if (state.scene) state.scene.music = message.track || null;
       setTrack(channels.music, message.track, fadeSecondsOf(message.fadeSeconds));
       break;
@@ -526,6 +815,7 @@ function handleMessage(message) {
       state.volumes.ambience = clamp(message.ambience);
       state.muted = !!message.muted;
       state.playing = !!message.playing;
+      alone.slept = false;
       state.kenBurns = message.kenBurns !== false;
       state.ambient = message.ambientAnimations === true;
       state.musicRepeats = message.musicRepeats === true;
@@ -541,11 +831,15 @@ function handleMessage(message) {
       }
       break;
     }
+    case 'next':
+      planNext(message);
+      break;
     case 'getStatus':
       break;
     default:
       logError(`unknown message type: ${message.type}`);
   }
+  refreshHeld();
   sendStatus(message.type);
 }
 
@@ -590,6 +884,8 @@ function sendStatus(reason) {
     viewport: `${window.innerWidth}x${window.innerHeight}`,
     artwork: state.imageInfo,
     video: videoStatus(),
+    held: heldStatus(),
+    alone: { scene: !!alone.scene, music: !!alone.music, slept: !!alone.slept },
     music: channelStatus(channels.music),
     ambience: channelStatus(channels.ambience),
     h264UHD: capability('avc1.640033', 3840, 2160),
@@ -622,6 +918,9 @@ context.addCustomMessageListener(NAMESPACE, (event) => {
 context.addEventListener(cast.framework.system.EventType.SENDER_CONNECTED, () => {
   // The phone is back, and with it the loop's source.
   if (recovery && recovery.timer) { recovery.attempts = 0; retryLoop(); }
+  refused = null;
+  downloads.forEach((file) => { file.failures = 0; file.notBefore = 0; });
+  refreshHeld();
   sendStatus('sender-connected');
 });
 
@@ -631,6 +930,7 @@ options.disableIdleTimeout = true;   // a non-media app: keep showing artwork
 options.skipPlayersLoad = true;      // audio/video elements only, no media player libraries
 options.statusText = 'AuraScapes';
 context.start(options);
+everySecond();
 
 // For diagnostics in the Chrome remote debugger and for the receiver's unit tests.
-globalThis.auraReceiver = { state, channels, handleMessage, sendStatus, ambient, pictures: () => pictures.slice() };
+globalThis.auraReceiver = { state, channels, handleMessage, sendStatus, ambient, pictures: () => pictures.slice(), held, next: () => next };
